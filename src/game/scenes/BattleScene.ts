@@ -77,7 +77,6 @@ export class BattleScene extends Phaser.Scene {
 
     // 士兵（方块，小）—— 分几列排开
     const soldierCount = 24
-    const cols = 4
     const rowsPerCol = 6
     for (let i = 0; i < soldierCount; i++) {
       const col = Math.floor(i / rowsPerCol)

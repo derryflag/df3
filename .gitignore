@@ -145,6 +145,10 @@ vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 .vite/
 
+# vue-tsc -b 编译 vite.config.ts 产生的副产物，无需提交
+vite.config.js
+vite.config.d.ts
+
 # Astro generated types
 .astro/
 
