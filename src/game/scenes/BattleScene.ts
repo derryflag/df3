@@ -16,13 +16,25 @@ import { Side, UNIT_BODY_H } from '../battle/placeholderArt'
 import { UnitView } from '../battle/UnitView'
 import { buildFormation } from '../battle/formation'
 import { ensureGrassTile, seededRandom } from '../battle/groundArt'
+import { hud, registerPanHandler, resetHud, formatClock, type HudDot } from '../../ui/hudState'
 
 // 相机平移（世界 px / 秒）与平滑系数（越大越跟手）
 const CAMERA_PAN_SPEED = 900
 const CAMERA_PAN_SMOOTH = 12
+const CAMERA_SHIFT_MULTIPLIER = 1.8
+
+// 鼠标靠近视口边缘时的自动滚动：内缩触发区（游戏像素）与最高速度比例（相对 CAMERA_PAN_SPEED）
+const CAMERA_EDGE_ZONE = 26
+const CAMERA_EDGE_SPEED_RATIO = 0.8
+
+// 相机边界缓冲：可活动范围在 CAMERA_BOUNDS 基础上再外扩一点，贴边时不至于“急停”
+const CAMERA_BOUNDS_BUFFER = 36
 
 // 每侧单位数量（100 v 100）
 const UNITS_PER_SIDE = 100
+
+// 对局倒计时（秒）：时间到按剩余兵力判胜
+const BATTLE_TIME_LIMIT_SEC = 120
 
 // 屏幕外剔除的视口余量（单位脚底锚点在身体底部，头顶/血条向上伸出，所以上方余量更大）
 const CULL_MARGIN_X = 140
@@ -59,7 +71,6 @@ interface Unit {
 export class BattleScene extends Phaser.Scene {
   private units: Unit[] = []
   private hpBars!: Phaser.GameObjects.Graphics
-  private resultText!: Phaser.GameObjects.Text
   private grid: (Unit | null)[][] = []
   private gridLines!: Phaser.GameObjects.Graphics
   // 行分桶：每个 tick 重建，供同排寻敌 / 换行寻敌 O(1) 查询
@@ -77,6 +88,18 @@ export class BattleScene extends Phaser.Scene {
     CAMERA_BOUNDS.width,
     CAMERA_BOUNDS.height
   )
+  // 鼠标拖拽平移：按下时的指针位置与目标镜头位置
+  private dragging = false
+  private dragStart = { pointerX: 0, pointerY: 0, scrollX: 0, scrollY: 0 }
+  // 指针在画布内的位置（边缘滚动用）；指针移出画布（含移到 HUD 上）时为 false
+  private pointerInside = false
+  private pointerX = 0
+  private pointerY = 0
+
+  // 对局进度 / 倒计时
+  private startedAt = 0
+  private finished = false
+  private timeLimitSec = BATTLE_TIME_LIMIT_SEC
 
   constructor() {
     super('BattleScene')
@@ -95,23 +118,23 @@ export class BattleScene extends Phaser.Scene {
     this.buckets.right = Array.from({ length: ROWS }, () => [])
 
     this.hpBars = this.add.graphics().setDepth(100000)
-    this.resultText = this.add.text(GAME_WIDTH / 2, 30, '', {
-      fontSize: '24px',
-      color: '#fff',
-      stroke: '#000',
-      strokeThickness: 4
-    }).setOrigin(0.5).setVisible(false).setDepth(100001).setScrollFactor(0)
-
-    this.add.text(12, GAME_HEIGHT - 26, '方向键 / WASD 移动视角（Shift 加速）　G 显示/隐藏网格（调试）', {
-      fontSize: '13px',
-      color: '#ffffff'
-    }).setAlpha(0.75).setDepth(100001).setScrollFactor(0)
 
     this.spawnSide('left')
     this.spawnSide('right')
 
     this.setupCamera()
     this.setupKeys()
+    this.setupPointer()
+
+    // HUD 初始状态（顶部血条 / 兵力 / 倒计时 / 小地图）
+    this.startedAt = this.time.now
+    resetHud(UNITS_PER_SIDE, this.timeLimitSec, {
+      x: this.camBounds.x,
+      y: this.camBounds.y,
+      w: this.camBounds.width,
+      h: this.camBounds.height
+    })
+    hud.camera = { x: this.targetScroll.x, y: this.targetScroll.y, w: GAME_WIDTH, h: GAME_HEIGHT }
 
     this.time.addEvent({
       delay: 100,
@@ -121,19 +144,47 @@ export class BattleScene extends Phaser.Scene {
     })
   }
 
-  // ===== 相机：限界 + 方向键 / WASD 平滑平移 =====
+  // ===== 相机：限界（含边界缓冲）+ 方向键 / WASD / 鼠标边缘滚动 / 拖拽 平滑平移 =====
   private setupCamera() {
+    // 在基础活动范围外再扩一圈缓冲，避免贴边急停
+    const b = CAMERA_BOUNDS_BUFFER
+    this.camBounds.setTo(
+      CAMERA_BOUNDS.x - b,
+      CAMERA_BOUNDS.y - b,
+      CAMERA_BOUNDS.width + b * 2,
+      CAMERA_BOUNDS.height + b * 2
+    )
     const cam = this.cameras.main
     cam.setBounds(this.camBounds.x, this.camBounds.y, this.camBounds.width, this.camBounds.height)
     // 初始视角：对准第 8 行附近的两军阵前
     cam.centerOn(0, rowYAt(8))
-    const maxX = this.camBounds.right - GAME_WIDTH
-    const maxY = this.camBounds.bottom - GAME_HEIGHT
-    this.targetScroll.set(
-      Phaser.Math.Clamp(cam.scrollX, this.camBounds.x, maxX),
-      Phaser.Math.Clamp(cam.scrollY, this.camBounds.y, maxY)
-    )
+    this.targetScroll.set(cam.scrollX, cam.scrollY)
+    this.clampTarget()
     cam.setScroll(this.targetScroll.x, this.targetScroll.y)
+
+    // 小地图点击/拖拽跳转：HUD → 场景
+    registerPanHandler((worldX, worldY) => {
+      this.targetScroll.set(worldX - GAME_WIDTH / 2, worldY - GAME_HEIGHT / 2)
+      this.clampTarget()
+    })
+    this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => registerPanHandler(null))
+  }
+
+  // 目标镜头位置限制在相机边界（含缓冲）内
+  private clampTarget() {
+    this.targetScroll.x = Phaser.Math.Clamp(
+      this.targetScroll.x, this.camBounds.x, this.camBounds.right - GAME_WIDTH
+    )
+    this.targetScroll.y = Phaser.Math.Clamp(
+      this.targetScroll.y, this.camBounds.y, this.camBounds.bottom - GAME_HEIGHT
+    )
+  }
+
+  // 指针靠近视口某条边的滚动强度：-1..1（越靠边越大，离开触发区为 0）
+  private edgeFactor(pos: number, size: number): number {
+    if (pos < CAMERA_EDGE_ZONE) return -(1 - pos / CAMERA_EDGE_ZONE)
+    if (pos > size - CAMERA_EDGE_ZONE) return (pos - (size - CAMERA_EDGE_ZONE)) / CAMERA_EDGE_ZONE
+    return 0
   }
 
   private setupKeys() {
@@ -146,6 +197,44 @@ export class BattleScene extends Phaser.Scene {
     this.gridKey = kb.addKey(Phaser.Input.Keyboard.KeyCodes.G)
   }
 
+  private setupPointer() {
+    this.input.on(Phaser.Input.Events.POINTER_DOWN, this.onPointerDown)
+    this.input.on(Phaser.Input.Events.POINTER_MOVE, this.onPointerMove)
+    this.input.on(Phaser.Input.Events.POINTER_UP, this.onPointerUp)
+    this.input.on(Phaser.Input.Events.GAME_OUT, this.onPointerOut)
+  }
+
+  private onPointerDown = (p: Phaser.Input.Pointer) => {
+    if (!p.leftButtonDown()) return
+    this.dragging = true
+    this.dragStart.pointerX = p.x
+    this.dragStart.pointerY = p.y
+    this.dragStart.scrollX = this.targetScroll.x
+    this.dragStart.scrollY = this.targetScroll.y
+  }
+
+  private onPointerMove = (p: Phaser.Input.Pointer) => {
+    this.pointerInside = true
+    this.pointerX = p.x
+    this.pointerY = p.y
+    if (!this.dragging) return
+    // 拖拽平移：抓取画面，内容跟随指针移动
+    this.targetScroll.set(
+      this.dragStart.scrollX - (p.x - this.dragStart.pointerX),
+      this.dragStart.scrollY - (p.y - this.dragStart.pointerY)
+    )
+    this.clampTarget()
+  }
+
+  private onPointerUp = () => {
+    this.dragging = false
+  }
+
+  private onPointerOut = () => {
+    this.pointerInside = false
+    this.dragging = false
+  }
+
   update(_time: number, delta: number) {
     if (!this.cursors || !this.wasd || !this.shiftKey) return
     if (this.gridKey && Phaser.Input.Keyboard.JustDown(this.gridKey)) {
@@ -153,35 +242,49 @@ export class BattleScene extends Phaser.Scene {
     }
     const dt = Math.min(delta, 50) / 1000
 
-    let dx = 0
-    let dy = 0
-    if (this.cursors.left.isDown || this.wasd.A.isDown) dx -= 1
-    if (this.cursors.right.isDown || this.wasd.D.isDown) dx += 1
-    if (this.cursors.up.isDown || this.wasd.W.isDown) dy -= 1
-    if (this.cursors.down.isDown || this.wasd.S.isDown) dy += 1
+    // 键盘方向输入
+    let moveX = 0
+    let moveY = 0
+    if (this.cursors.left.isDown || this.wasd.A.isDown) moveX -= 1
+    if (this.cursors.right.isDown || this.wasd.D.isDown) moveX += 1
+    if (this.cursors.up.isDown || this.wasd.W.isDown) moveY -= 1
+    if (this.cursors.down.isDown || this.wasd.S.isDown) moveY += 1
 
-    if (dx !== 0 || dy !== 0) {
-      const len = Math.hypot(dx, dy)
-      const speed = CAMERA_PAN_SPEED * (this.shiftKey.isDown ? 1.8 : 1)
-      this.targetScroll.x += (dx / len) * speed * dt
-      this.targetScroll.y += (dy / len) * speed * dt
+    // 鼠标贴近视口边缘自动滚动（拖拽中不触发）
+    if (!this.dragging && this.pointerInside) {
+      moveX += this.edgeFactor(this.pointerX, GAME_WIDTH) * CAMERA_EDGE_SPEED_RATIO
+      moveY += this.edgeFactor(this.pointerY, GAME_HEIGHT) * CAMERA_EDGE_SPEED_RATIO
     }
 
-    // 目标位置限制在相机边界内
-    this.targetScroll.x = Phaser.Math.Clamp(
-      this.targetScroll.x, this.camBounds.x, this.camBounds.right - GAME_WIDTH
-    )
-    this.targetScroll.y = Phaser.Math.Clamp(
-      this.targetScroll.y, this.camBounds.y, this.camBounds.bottom - GAME_HEIGHT
-    )
+    if (!this.dragging) {
+      const len = Math.hypot(moveX, moveY)
+      if (len > 0) {
+        const speed = CAMERA_PAN_SPEED * (this.shiftKey.isDown ? CAMERA_SHIFT_MULTIPLIER : 1)
+        const scale = len > 1 ? 1 / len : 1
+        this.targetScroll.x += moveX * scale * speed * dt
+        this.targetScroll.y += moveY * scale * speed * dt
+      }
+    }
+    this.clampTarget()
 
-    // 平滑追随目标（指数趋近，帧率无关）
+    // 平滑追随目标（指数阻尼，帧率无关）
     const cam = this.cameras.main
     const t = 1 - Math.exp(-CAMERA_PAN_SMOOTH * dt)
     cam.scrollX = Phaser.Math.Linear(cam.scrollX, this.targetScroll.x, t)
     cam.scrollY = Phaser.Math.Linear(cam.scrollY, this.targetScroll.y, t)
 
     this.updateCulling(cam)
+    this.updateHudCamera(cam)
+  }
+
+  // 相机视野框 → HUD（小地图用），只在位置变化时写入，避免无意义触发响应式更新
+  private updateHudCamera(cam: Phaser.Cameras.Scene2D.Camera) {
+    const c = hud.camera
+    if (Math.abs(c.x - cam.scrollX) < 0.01 && Math.abs(c.y - cam.scrollY) < 0.01) return
+    c.x = cam.scrollX
+    c.y = cam.scrollY
+    c.w = cam.width
+    c.h = cam.height
   }
 
   // 屏幕外剔除：只切 Sprite 可见性，不销毁对象；相机平移时逐帧更新
@@ -393,8 +496,6 @@ export class BattleScene extends Phaser.Scene {
   private tick = () => {
     const dt = 0.1
     const now = this.time.now
-    let leftAlive = 0
-    let rightAlive = 0
 
     // 行分桶：按行重建（O(n)），之后同排寻敌 / 换行寻敌只查对应行的桶
     for (let r = 0; r < ROWS; r++) {
@@ -403,8 +504,6 @@ export class BattleScene extends Phaser.Scene {
     }
     for (const u of this.units) {
       if (!u.alive) continue
-      if (u.side === 'left') leftAlive++
-      else rightAlive++
       this.buckets[u.side][u.cell.row].push(u)
     }
 
@@ -457,6 +556,9 @@ export class BattleScene extends Phaser.Scene {
       if (u.alive) u.view.setDepth(u.view.y)
     }
     this.drawHpBars()
+    // HUD 快照在本 tick 战斗结算之后统计（兵力 / 总血量 / 小地图光点 / 倒计时），
+    // 保证 HUD 与场景实际存活状态同 tick 一致
+    const { leftAlive, rightAlive } = this.updateHud(now)
     this.checkResult(leftAlive, rightAlive)
   }
 
@@ -554,15 +656,81 @@ export class BattleScene extends Phaser.Scene {
     }
   }
 
-  private checkResult(leftAlive: number, rightAlive: number) {
-    if (this.resultText.visible) return
-    if (leftAlive === 0 && rightAlive === 0) this.showResult('平局')
-    else if (leftAlive === 0) this.showResult('蓝方胜利')
-    else if (rightAlive === 0) this.showResult('红方胜利')
+  // 每 tick 把战斗快照写入 Vue HUD 状态，并推进倒计时；返回本 tick 结束时的存活兵力
+  private updateHud(now: number): { leftAlive: number; rightAlive: number } {
+    let leftAlive = 0
+    let rightAlive = 0
+    let leftHp = 0
+    let leftMaxHp = 0
+    let rightHp = 0
+    let rightMaxHp = 0
+    const dots: HudDot[] = []
+    for (const u of this.units) {
+      if (!u.alive) continue
+      if (u.side === 'left') {
+        leftAlive++
+        leftHp += u.hp
+        leftMaxHp += u.maxHp
+      } else {
+        rightAlive++
+        rightHp += u.hp
+        rightMaxHp += u.maxHp
+      }
+      dots.push({ x: u.view.x, y: u.view.y, side: u.side, hero: u.isHero })
+    }
+
+    const l = hud.left
+    l.alive = leftAlive
+    l.total = UNITS_PER_SIDE
+    l.hp = Math.max(0, Math.round(leftHp))
+    l.maxHp = leftMaxHp
+    l.hpRatio = leftMaxHp > 0 ? Math.max(0, leftHp) / leftMaxHp : 0
+
+    const r = hud.right
+    r.alive = rightAlive
+    r.total = UNITS_PER_SIDE
+    r.hp = Math.max(0, Math.round(rightHp))
+    r.maxHp = rightMaxHp
+    r.hpRatio = rightMaxHp > 0 ? Math.max(0, rightHp) / rightMaxHp : 0
+
+    // 小地图光点：存活单位的投影位置
+    hud.dots = dots
+
+    if (!this.finished) {
+      const elapsed = Math.max(0, (now - this.startedAt) / 1000)
+      hud.elapsedSec = elapsed
+      hud.remainSec = Math.max(0, this.timeLimitSec - elapsed)
+
+      // 倒计时结束：按剩余兵力判胜（相同则平局）
+      if (hud.remainSec <= 0) {
+        if (leftAlive > rightAlive) this.showResult('红方胜利', leftAlive, rightAlive)
+        else if (rightAlive > leftAlive) this.showResult('蓝方胜利', leftAlive, rightAlive)
+        else this.showResult('平局', leftAlive, rightAlive)
+      }
+    }
+    return { leftAlive, rightAlive }
   }
 
-  private showResult(text: string) {
-    this.resultText.setText(text).setVisible(true)
+  private checkResult(leftAlive: number, rightAlive: number) {
+    if (this.finished) return
+    if (leftAlive === 0 && rightAlive === 0) this.showResult('平局', leftAlive, rightAlive)
+    else if (leftAlive === 0) this.showResult('蓝方胜利', leftAlive, rightAlive)
+    else if (rightAlive === 0) this.showResult('红方胜利', leftAlive, rightAlive)
+  }
+
+  // 结算：写入 HUD（Vue 居中横幅），冻结倒计时
+  private showResult(text: string, leftAlive: number, rightAlive: number) {
+    if (this.finished) return
+    this.finished = true
+    const elapsed = Math.min(
+      Math.max(0, (this.time.now - this.startedAt) / 1000),
+      this.timeLimitSec
+    )
+    hud.elapsedSec = elapsed
+    hud.remainSec = Math.max(0, this.timeLimitSec - elapsed)
+    hud.resultText = text
+    hud.resultSub = `红方 ${leftAlive} 人 · 蓝方 ${rightAlive} 人 · 用时 ${formatClock(elapsed)}`
+    hud.phase = 'finished'
   }
 }
 
