@@ -25,6 +25,7 @@ export class UnitView {
   private currentAnim: UnitAnim = 'idle'
   private hitFlashUntil = 0
   private dead = false
+  private culled = false
 
   constructor(scene: Phaser.Scene, side: Side, kind: UnitKind, x: number, y: number, scale: number) {
     this.scene = scene
@@ -89,9 +90,24 @@ export class UnitView {
   playDead(): void {
     if (this.dead) return
     this.dead = true
+    this.culled = false
+    // 即使死亡时处于屏幕外剔除状态，也恢复可见让死亡动画/淡出正常进行
+    this.sprite.setVisible(true)
     this.hitFlashUntil = 0
     this.sprite.clearTint()
     this.playAnim('dead')
+  }
+
+  // 屏幕外剔除：只切可见性，不销毁对象；死亡后的可见性由 playDead 流程接管
+  setCulled(culled: boolean): void {
+    if (this.dead) return
+    if (this.culled === culled) return
+    this.culled = culled
+    this.sprite.setVisible(!culled)
+  }
+
+  get isVisible(): boolean {
+    return this.sprite.visible
   }
 
   // 受击闪白：v4 用 FILL 模式把贴图颜色整体替换为纯白（保留 alpha 轮廓）

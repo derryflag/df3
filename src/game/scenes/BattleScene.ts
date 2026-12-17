@@ -7,16 +7,27 @@ import {
   GROUND_FAR_ROW,
   GROUND_NEAR_ROW,
   CAMERA_BOUNDS,
+  TILE_W,
   projectCell,
   projectPoint,
   rowYAt
 } from '../battle/layout'
 import { Side, UNIT_BODY_H } from '../battle/placeholderArt'
 import { UnitView } from '../battle/UnitView'
+import { buildFormation } from '../battle/formation'
+import { ensureGrassTile, seededRandom } from '../battle/groundArt'
 
 // 相机平移（世界 px / 秒）与平滑系数（越大越跟手）
 const CAMERA_PAN_SPEED = 900
 const CAMERA_PAN_SMOOTH = 12
+
+// 每侧单位数量（100 v 100）
+const UNITS_PER_SIDE = 100
+
+// 屏幕外剔除的视口余量（单位脚底锚点在身体底部，头顶/血条向上伸出，所以上方余量更大）
+const CULL_MARGIN_X = 140
+const CULL_MARGIN_TOP = 200
+const CULL_MARGIN_BOTTOM = 80
 
 // 图层深度（单位深度取其投影后的脚底 y，约为 100 ~ 1100）
 const DEPTH_SKY = -30000
@@ -51,6 +62,8 @@ export class BattleScene extends Phaser.Scene {
   private resultText!: Phaser.GameObjects.Text
   private grid: (Unit | null)[][] = []
   private gridLines!: Phaser.GameObjects.Graphics
+  // 行分桶：每个 tick 重建，供同排寻敌 / 换行寻敌 O(1) 查询
+  private buckets: Record<Side, Unit[][]> = { left: [], right: [] }
 
   // 相机控制
   private cursors?: Phaser.Types.Input.Keyboard.CursorKeys
@@ -78,6 +91,8 @@ export class BattleScene extends Phaser.Scene {
       this.grid[r] = []
       for (let c = 0; c < COLS; c++) this.grid[r][c] = null
     }
+    this.buckets.left = Array.from({ length: ROWS }, () => [])
+    this.buckets.right = Array.from({ length: ROWS }, () => [])
 
     this.hpBars = this.add.graphics().setDepth(100000)
     this.resultText = this.add.text(GAME_WIDTH / 2, 30, '', {
@@ -87,7 +102,7 @@ export class BattleScene extends Phaser.Scene {
       strokeThickness: 4
     }).setOrigin(0.5).setVisible(false).setDepth(100001).setScrollFactor(0)
 
-    this.add.text(12, GAME_HEIGHT - 26, '方向键 / WASD 移动视角（Shift 加速）　G 显示/隐藏网格', {
+    this.add.text(12, GAME_HEIGHT - 26, '方向键 / WASD 移动视角（Shift 加速）　G 显示/隐藏网格（调试）', {
       fontSize: '13px',
       color: '#ffffff'
     }).setAlpha(0.75).setDepth(100001).setScrollFactor(0)
@@ -165,6 +180,21 @@ export class BattleScene extends Phaser.Scene {
     const t = 1 - Math.exp(-CAMERA_PAN_SMOOTH * dt)
     cam.scrollX = Phaser.Math.Linear(cam.scrollX, this.targetScroll.x, t)
     cam.scrollY = Phaser.Math.Linear(cam.scrollY, this.targetScroll.y, t)
+
+    this.updateCulling(cam)
+  }
+
+  // 屏幕外剔除：只切 Sprite 可见性，不销毁对象；相机平移时逐帧更新
+  private updateCulling(cam: Phaser.Cameras.Scene2D.Camera) {
+    const left = cam.scrollX - CULL_MARGIN_X
+    const right = cam.scrollX + cam.width + CULL_MARGIN_X
+    const top = cam.scrollY - CULL_MARGIN_TOP
+    const bottom = cam.scrollY + cam.height + CULL_MARGIN_BOTTOM
+    for (const u of this.units) {
+      if (!u.alive) continue
+      const v = u.view
+      v.setCulled(v.x < left || v.x > right || v.y < top || v.y > bottom)
+    }
   }
 
   // ===== 背景层 =====
@@ -204,28 +234,22 @@ export class BattleScene extends Phaser.Scene {
   }
 
   // 地面：世界空间，随相机 1:1 移动
+  // 用可平铺的草地噪声贴图铺满相机活动范围（替代原来的纯色棋盘格），再叠加透视投影的色斑/草簇/土路
   private drawGround() {
-    const g = this.add.graphics().setDepth(DEPTH_GROUND)
+    const tileKey = ensureGrassTile(this)
+    const margin = 64
+    this.add.tileSprite(
+      CAMERA_BOUNDS.x - margin,
+      CAMERA_BOUNDS.y - margin,
+      CAMERA_BOUNDS.width + margin * 2,
+      CAMERA_BOUNDS.height + margin * 2,
+      tileKey
+    ).setOrigin(0, 0).setDepth(DEPTH_GROUND)
 
-    // 棋盘之外的大草地（向两侧及近处大幅外扩，镜头滚到边界也不露底）
-    this.fillGroundQuad(
-      g, GROUND_FAR_ROW, GROUND_NEAR_ROW + GROUND_EXT_ROWS,
-      -0.5 - GROUND_EXT_COLS, COLS - 0.5 + GROUND_EXT_COLS,
-      0x567442
-    )
-
-    // 棋盘格子：逐行逐列画梯形四边形，行与行共享边界，严格贴合无缝
-    for (let r = 0; r < ROWS; r++) {
-      const topRow = r - 0.5
-      const bottomRow = r + 0.5
-      for (let c = 0; c < COLS; c++) {
-        const color = (r + c) % 2 === 0 ? 0x6f8f52 : 0x78985a
-        this.fillGroundQuad(g, topRow, bottomRow, c - 0.5, c + 0.5, color)
-      }
-    }
+    this.drawGroundDetail()
 
     // 网格边界线（调试用）：默认隐藏，按 G 显示
-    this.gridLines = this.add.graphics().setDepth(DEPTH_GROUND + 1).setVisible(false)
+    this.gridLines = this.add.graphics().setDepth(DEPTH_GROUND + 2).setVisible(false)
     this.gridLines.lineStyle(1, 0x46583a, 0.28)
 
     // 行边界线（横向，随透视收窄）
@@ -246,13 +270,44 @@ export class BattleScene extends Phaser.Scene {
       }
     }
 
-    // 中线（两军分界，col = 中心处 x 恒为 0）
-    g.lineStyle(3, 0x8a4a3a, 0.6)
-    const midTop = projectPoint(GROUND_FAR_ROW, (COLS - 1) / 2)
-    const midBottom = projectPoint(GROUND_NEAR_ROW, (COLS - 1) / 2)
-    g.lineBetween(midTop.x, midTop.y, midBottom.x, midBottom.y)
-
     this.drawFarHaze()
+  }
+
+  // 地面细节：中央土路 + 大块色斑 + 草簇（全部按透视投影定位，近大远小）
+  private drawGroundDetail() {
+    const g = this.add.graphics().setDepth(DEPTH_GROUND + 1)
+    const rand = seededRandom(0xdf3c0de)
+    const farRow = GROUND_FAR_ROW
+    const nearRow = GROUND_NEAR_ROW + GROUND_EXT_ROWS
+
+    // 中央土路：两层半透明梯形形成柔和边缘（替换原来的硬边红色中线）
+    const midCol = (COLS - 1) / 2
+    this.fillGroundQuad(g, farRow, nearRow, midCol - 1.1, midCol + 1.1, 0x8f8158, 0.1)
+    this.fillGroundQuad(g, farRow, nearRow, midCol - 0.55, midCol + 0.55, 0x9c8c60, 0.12)
+
+    // 细节集中在棋盘及近端延伸区域，避免浪费在永远看不到的远处外扩区
+    const leftCol = -0.5 - 8
+    const rightCol = COLS - 0.5 + 8
+    const detailNearRow = GROUND_NEAR_ROW + 2.5
+    const detailRowSpan = detailNearRow - farRow
+    const colSpan = rightCol - leftCol
+
+    // 大块色斑（深浅草色交替，低对比度）
+    const blotchColors = [0x5c7a47, 0x86a363, 0x7a9a5e, 0x8f9c68]
+    for (let i = 0; i < 140; i++) {
+      const p = projectPoint(farRow + rand() * detailRowSpan, leftCol + rand() * colSpan)
+      const radius = (0.45 + rand() * 1.5) * TILE_W * p.scale
+      g.fillStyle(blotchColors[Math.floor(rand() * blotchColors.length)], 0.05 + rand() * 0.07)
+      g.fillEllipse(p.x, p.y, radius * 2, radius * 0.9)
+    }
+
+    // 草簇：小椭圆，近大远小
+    for (let i = 0; i < 320; i++) {
+      const p = projectPoint(farRow + rand() * detailRowSpan, leftCol + rand() * colSpan)
+      const s = (0.1 + rand() * 0.16) * TILE_W * p.scale
+      g.fillStyle(rand() < 0.5 ? 0x54713f : 0x93ad72, 0.22 + rand() * 0.2)
+      g.fillEllipse(p.x, p.y, s * 2, s * 0.9)
+    }
   }
 
   // 地面远端雾化：几段递减透明度叠加，增强空气透视
@@ -287,13 +342,14 @@ export class BattleScene extends Phaser.Scene {
     bottomRowPos: number,
     leftColPos: number,
     rightColPos: number,
-    color: number
+    color: number,
+    alpha = 1
   ) {
     const tl = projectPoint(topRowPos, leftColPos)
     const tr = projectPoint(topRowPos, rightColPos)
     const br = projectPoint(bottomRowPos, rightColPos)
     const bl = projectPoint(bottomRowPos, leftColPos)
-    g.fillStyle(color, 1)
+    g.fillStyle(color, alpha)
     g.beginPath()
     g.moveTo(tl.x, tl.y)
     g.lineTo(tr.x, tr.y)
@@ -304,17 +360,10 @@ export class BattleScene extends Phaser.Scene {
   }
 
   // ===== 出生与单位视图 =====
-  // 两侧各 17 人：1 名武将 + 8 行 × 2 列纵深深处的士兵方阵
+  // 两侧各 100 人：阵型由 buildFormation 生成（1 名武将 + 99 名士兵，左右镜像）
   private spawnSide(side: Side) {
-    const heroRow = 8
-    const heroCol = side === 'left' ? 6 : COLS - 7        // 左 6 / 右 17
-    this.spawnUnit(side, heroRow, heroCol, true)
-
-    const soldierCols = side === 'left' ? [7, 8] : [COLS - 9, COLS - 8]  // 左 [7,8] / 右 [15,16]
-    for (let r = 4; r <= 11; r++) {
-      for (const col of soldierCols) {
-        this.spawnUnit(side, r, col, false)
-      }
+    for (const slot of buildFormation(side, UNITS_PER_SIDE)) {
+      this.spawnUnit(side, slot.row, slot.col, slot.isHero)
     }
   }
 
@@ -347,10 +396,20 @@ export class BattleScene extends Phaser.Scene {
     let leftAlive = 0
     let rightAlive = 0
 
+    // 行分桶：按行重建（O(n)），之后同排寻敌 / 换行寻敌只查对应行的桶
+    for (let r = 0; r < ROWS; r++) {
+      this.buckets.left[r].length = 0
+      this.buckets.right[r].length = 0
+    }
     for (const u of this.units) {
       if (!u.alive) continue
       if (u.side === 'left') leftAlive++
       else rightAlive++
+      this.buckets[u.side][u.cell.row].push(u)
+    }
+
+    for (const u of this.units) {
+      if (!u.alive) continue
       u.attackCooldown = Math.max(0, u.attackCooldown - dt)
       u.view.update(now)
 
@@ -401,12 +460,14 @@ export class BattleScene extends Phaser.Scene {
     this.checkResult(leftAlive, rightAlive)
   }
 
+  // 同排寻敌：只遍历敌方在本行的分桶（桶为本 tick 开始时重建，可能含本 tick 内已阵亡的单位，需再判 alive）
   private findTargetInRow(u: Unit): Unit | null {
+    const enemySide: Side = u.side === 'left' ? 'right' : 'left'
+    const bucket = this.buckets[enemySide][u.cell.row]
     let best: Unit | null = null
     let bestColDist = Infinity
-    for (const other of this.units) {
-      if (!other.alive || other.side === u.side) continue
-      if (other.cell.row !== u.cell.row) continue
+    for (const other of bucket) {
+      if (!other.alive) continue
       const cd = Math.abs(other.cell.col - u.cell.col)
       if (cd < bestColDist) {
         bestColDist = cd
@@ -435,10 +496,11 @@ export class BattleScene extends Phaser.Scene {
 
   private trySeekOtherRow(u: Unit) {
     if (this.tryMoveForward(u)) return
+    const enemySide: Side = u.side === 'left' ? 'right' : 'left'
     const tryRows = [u.cell.row + 1, u.cell.row - 1]
     for (const tr of tryRows) {
       if (tr < 0 || tr >= ROWS) continue
-      const hasEnemy = this.units.some(o => o.alive && o.side !== u.side && o.cell.row === tr)
+      const hasEnemy = this.buckets[enemySide][tr].some(o => o.alive)
       if (!hasEnemy) continue
       if (!this.isBlocked(u, tr, u.cell.col)) {
         this.startMove(u, tr, u.cell.col)
@@ -476,6 +538,10 @@ export class BattleScene extends Phaser.Scene {
     this.hpBars.clear()
     for (const u of this.units) {
       if (!u.alive) continue
+      // 屏幕外剔除的单位不画血条
+      if (!u.view.isVisible) continue
+      // 小兵只在受伤后显示血条；武将血条始终保留
+      if (!u.isHero && u.hp >= u.maxHp) continue
       const w = 22 * u.view.scale
       const x = u.view.x - w / 2
       // 血条在头顶上方（头顶 = 脚位 y - UNIT_BODY_H * scale）
